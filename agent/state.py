@@ -34,6 +34,8 @@ class AgentState(BaseModel):
     last_png_bytes: Optional[bytes] = None
     last_png_bytes_raw: Optional[bytes] = None
     last_screenshot_path: Optional[str] = None
+    interaction_map: List[Dict[str, Any]] = Field(default_factory=list)
+    mode: str = "hybrid_dom"
 
     step_count: int = 0
     retry_count: int = 0
@@ -45,7 +47,6 @@ class AgentState(BaseModel):
 
     stage: Stage = Stage.HOME
     last_action: Optional[Dict[str, Any]] = None
-    last_bbox: Optional[tuple[int, int, int, int]] = None
     refine_level: int = 0
     pending_candidates: List[Dict[str, Any]] = Field(default_factory=list)
     extracted_release: Optional[ReleaseInfo] = None

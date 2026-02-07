@@ -25,9 +25,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--headed", action="store_true", help="run browser headed")
     parser.add_argument("--max-steps", type=int, default=25)
     parser.add_argument("--max-retries", type=int, default=3)
+    parser.add_argument("--recursion-limit", type=int, default=100)
     parser.add_argument("--vlm-model", default=None, help="override VLM model name")
     parser.add_argument("--router-model", default=None, help="override router model name")
     parser.add_argument("--prompt-model", default=None, help="override prompt model name")
+    parser.add_argument("--profile-dir", default=None, help="persistent browser profile dir (opt-in)")
+    parser.add_argument(
+        "--mode",
+        default="hybrid_dom",
+        choices=["hybrid_dom"],
+        help="navigation mode (selectors only)",
+    )
     return parser.parse_args()
 
 
@@ -38,7 +46,7 @@ def main() -> int:
     logger = get_logger()
     tracer = TraceWriter.create()
 
-    browser = BrowserSession(headed=args.headed)
+    browser = BrowserSession(headed=args.headed, user_data_dir=args.profile_dir)
     vision = VisionClient(model_nav=config.model_vlm, model_extract=config.model_vlm)
     validator = Validator()
     extractor = ReleaseExtractor(vision)
@@ -53,12 +61,16 @@ def main() -> int:
         max_steps=args.max_steps,
         max_retries_per_stage=args.max_retries,
         run_dir=tracer.run_dir,
+        mode=args.mode,
     )
 
     browser.start(args.url)
     try:
         graph = build_graph(browser, vision, validator, extractor, tracer, logger)
-        final_state: Dict[str, Any] = graph.invoke(state.model_dump())
+        final_state: Dict[str, Any] = graph.invoke(
+            state.model_dump(),
+            config={"recursion_limit": args.recursion_limit},
+        )
     finally:
         browser.close()
 
@@ -73,7 +85,7 @@ def main() -> int:
 
 def _try_load_dotenv() -> None:
     try:
-        from dotenv import load_dotenv  # type: ignore
+        from dotenv import load_dotenv
     except Exception:
         return
     load_dotenv()

@@ -1,18 +1,17 @@
-<<<<<<< HEAD
-# browser-automation-tool
-=======
-# VLM GitHub Releases Navigator
+# VLM GitHub Releases Navigator (Selector-Based)
 
-A CLI tool that uses a vision-language model (VLM) plus Playwright to navigate GitHub without any CSS selectors or XPath. The agent makes all navigation decisions from screenshots and executes only bounding‑box actions (click/type/scroll/back), then extracts the latest release info as structured JSON.
+A CLI tool that uses a vision-language model (VLM) plus Playwright to navigate GitHub **using selector targets** derived from a compact DOM interaction map. It does **not** use bounding boxes or coordinate clicks. The agent navigates to a repository’s Releases page and extracts the latest release version, tag, and author.
 
-It is designed to be fully selector‑free and reproducible from a fresh clone, with debug traces saved to disk for inspection.
+## What This Does
+- Opens GitHub and searches for a target repo.
+- Navigates to the repository page.
+- Opens Releases (or goes to `/releases/latest`).
+- Extracts the latest release metadata using a VLM.
 
-## Demo flow (GitHub)
-1) Open github.com
-2) Search for the target repo (default: openclaw/openclaw)
-3) Click into the repository
-4) Open Releases
-5) Extract latest release fields
+## Key Design Points
+- **Selector-only navigation:** Actions are executed with Playwright locators driven by VLM targets (role/name, href fragments, labels, placeholders, or unique selectors from the interaction map).
+- **Resilient extraction:** Extraction is performed on `/releases/latest` with a full-page screenshot to ensure the latest card is visible.
+- **Automatic scrolling:** If the interaction map doesn’t contain a suitable target, the agent scrolls down to explore.
 
 ## Quickstart
 ```bash
@@ -22,14 +21,14 @@ pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
-### Configuration
-Set required environment variables:
-- `OPENAI_API_KEY` (required)
+## Configuration
+Required environment variable:
+- `OPENAI_API_KEY`
 
 Optional model overrides:
-- `OPENAI_MODEL_VLM` (default: gpt-5-mini)
-- `OPENAI_MODEL_ROUTER` (default: gpt-5-nano)
-- `OPENAI_MODEL_PROMPT` (default: gpt-5-mini)
+- `OPENAI_MODEL_VLM` (default: `gpt-5-mini`)
+- `OPENAI_MODEL_ROUTER` (default: `gpt-5-nano`)
+- `OPENAI_MODEL_PROMPT` (default: `gpt-5-mini`)
 
 Two ways to configure:
 
@@ -41,80 +40,71 @@ export OPENAI_API_KEY="your_key_here"
 Option B: use a .env file
 ```bash
 cp .env.example .env
-# edit .env and set OPENAI_API_KEY
+
 ```
 
-## Usage
-Default repo:
-```bash
-python navigate.py --repo "openclaw/openclaw"
-```
+## Usage (Repo Required)
+Run with an explicit repo every time:
 
-Custom start URL and prompt:
 ```bash
-python navigate.py --url "https://github.com" --prompt "search for openclaw and get the current release and related tags"
+python navigate.py --repo "openclaw/openclaw" --mode hybrid_dom
 ```
 
 Headed mode (debug):
 ```bash
-python navigate.py --repo "openclaw/openclaw" --headed
+python navigate.py --repo "openclaw/openclaw" --mode hybrid_dom --headed
+```
+
+Custom start URL and prompt:
+```bash
+python navigate.py --repo "openclaw/openclaw" --mode hybrid_dom \
+  --url "https://github.com" \
+  --prompt "search for openclaw and get the latest release"
 ```
 
 Override models:
 ```bash
-python navigate.py --repo "openclaw/openclaw" --vlm-model gpt-5-mini --router-model gpt-5-nano --prompt-model gpt-5-mini
+python navigate.py --repo "openclaw/openclaw" --mode hybrid_dom \
+  --vlm-model gpt-5-mini --router-model gpt-5-nano --prompt-model gpt-5-mini
 ```
 
 Write JSON to file:
 ```bash
-python navigate.py --repo "openclaw/openclaw" --out output.json
+python navigate.py --repo "openclaw/openclaw" --mode hybrid_dom --out output.json
+```
+
+Increase recursion limit (if needed):
+```bash
+python navigate.py --repo "openclaw/openclaw" --mode hybrid_dom --recursion-limit 100
 ```
 
 ## Output
-The tool prints JSON to stdout:
-```json
-{
-  "repository": "openclaw/openclaw",
-  "latest_release": {
-    "version": "...",
-    "tag": "...",
-    "author": "..."
-  }
-}
-```
+The tool prints JSON to stdout
 
-## How the vision agent works (high level)
-- **Observe**: capture a raw Playwright screenshot (PNG bytes), URL, and title.
-- **Decide**: send the raw screenshot + subgoal to the VLM; receive a strict JSON action.
-- **Act**: execute the action via Playwright mouse/keyboard primitives only.
-- **Validate**: check URL/screenshot hashes for progress, and recover on stalls.
-- **Extract**: once on Releases, use the VLM to parse the latest release fields.
+## How The Agent Works
+- **Observe:** Capture a screenshot and build a compact DOM interaction map.
+- **Decide:** Ask the VLM for the next action using the interaction map (selectors only).
+- **Act:** Execute actions via Playwright locators (href, role+name, label/placeholder, text, or unique selector).
+- **Validate:** Detect progress, recover from stalls, and scroll when targets aren’t present.
+- **Extract:** Navigate to `/releases/latest`, capture a full-page screenshot, and parse version/tag/author.
 
-### Region exploration fallback
-On GitHub search results, the model returns a **coarse bounding box** for the first result card. The agent then performs deterministic “region exploration” within that box (grid clicks, multi‑round shrinking toward the top‑left) until the URL changes to the target repo. This avoids tight‑bbox brittleness without using selectors.
-
-## Debug artifacts
+## Debug Artifacts
 Each run saves artifacts to `runs/<timestamp>/`:
 - `step_01.png`, `step_02.png`, ...
 - `step_01_observation.json`
 - `step_01_action.json`
 
-Annotated images (bbox overlays) are for **debug only** and are never used as model input.
+## Limitations & Failure Modes
+- UI changes, cookie banners, or rate limits may reduce navigation reliability.
+- Logged-out GitHub pages sometimes change layout depending on location or experiments.
+- Release extraction is screenshot-based; if the latest release card is hidden, extraction may fail.
 
-## Limitations & failure modes
-- UI changes, cookie banners, or promotions can degrade navigation accuracy.
-- GitHub rate limits or bot detection can block navigation.
-- Small clickable targets (icons/badges) are harder for pure vision to hit reliably.
-- The agent does not read DOM text; all extraction is from screenshots.
-
-## Safety & privacy
-- **No login state is stored or shipped.**
+## Safety & Privacy
+- **No login state is stored.**
 - Browser profiles, cookies, and caches are ignored via `.gitignore` and are not part of the repo.
-- Only raw screenshots are sent to the VLM; annotated debug images are never used for inference.
+- Only raw screenshots are sent to the VLM.
 
-## Reproducibility notes
+## Reproducibility Notes
 - Default viewport: 1280x720
-- Default limits: max steps = 25, max retries per stage = 3
-- Run headed with `--headed` to visually debug.
-- If you need slower interactions, adjust `slow_mo_ms` or `action_delay_ms` in `tools/browser.py`.
->>>>>>> 2125778 (Initial commit)
+- Default limits: `max_steps=25`, `max_retries=3`
+- Use `--headed` to visually debug.

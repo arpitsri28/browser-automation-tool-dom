@@ -18,22 +18,26 @@ class ExpectSpec(BaseModel):
     page_contains_text: Optional[str] = None
 
 
-class CandidateBBox(BaseModel):
-    bbox: list[int]
-    confidence: Optional[float] = None
+class TargetSpec(BaseModel):
+    strategy: str
+    role: Optional[str] = None
+    name: Optional[str] = None
+    href_contains: Optional[str] = None
     text: Optional[str] = None
-    reason: Optional[str] = None
+    label: Optional[str] = None
+    placeholder: Optional[str] = None
+    selector: Optional[str] = None
+    nth: Optional[int] = None
 
 
 class Action(BaseModel):
     type: str
     reason: str
-    bbox: Optional[list[int]] = None
+    target: Optional[TargetSpec] = None
     text: Optional[str] = None
     key: Optional[str] = None
     scroll: Optional[ScrollSpec] = None
     expect: Optional[ExpectSpec] = None
-    candidates: Optional[list[CandidateBBox]] = None
 
 
 class ReleaseExtract(BaseModel):
@@ -47,6 +51,8 @@ class VisionClient:
         self._client = OpenAI()
         self._model_nav = model_nav
         self._model_extract = model_extract or model_nav
+        self.last_request: Optional[Dict[str, Any]] = None
+        self.last_response_text: Optional[str] = None
 
     @staticmethod
     def _b64(png_bytes: bytes) -> str:
@@ -61,8 +67,8 @@ class VisionClient:
         )
         user = (
             f"Stage: {stage}. Subgoal: {subgoal}. "
-            "Return JSON: {type, reason, bbox?, text?, key?, scroll?, expect?}. "
-            "bbox uses pixel coordinates [x1,y1,x2,y2] in the screenshot." 
+            "Return JSON: {type, reason, target?, text?, key?, scroll?, expect?}. "
+            "Use a target from the interaction map only."
         )
         return self._call_action(self._model_nav, system, user, png_bytes)
 
@@ -73,6 +79,37 @@ class VisionClient:
         )
         user = f"Repository: {repo}. Extract latest release info from the page."
         return self._call_extract(self._model_extract, system, user, png_bytes)
+
+    def get_action_hybrid(
+        self,
+        png_bytes: bytes,
+        interaction_map_json: str,
+        subgoal: str,
+        stage: str,
+    ) -> Action:
+        system = (
+            "You are a hybrid VLM + DOM navigation agent. "
+            "You must return STRICT JSON that matches the Action schema ONLY, with no prose. "
+            "Use the interaction map to choose robust targets. "
+            "Avoid CSS selectors unless a unique selector is explicitly provided in the interaction map; if so, "
+            "you may use strategy='direct_selector' with selector set to that value. "
+            "Target must be present. "
+            "Prefer targeting by href_contains, then role+name, then label/placeholder, then text. "
+            "When entering text, use type with a textbox target (role='textbox'). "
+            "If the interaction map contains a textbox with name/label/placeholder 'Search', choose it for typing. "
+            "If you set expect.page_contains_text, use a short literal snippet that appears on the page."
+            "If no suitable target exists in the interaction map, return type='scroll' with direction='down' and amount=500. "
+            "If ambiguous, set nth and briefly mention why in reason. "
+            "If no suitable target exists, choose scroll/back/noop appropriately."
+        )
+        user = (
+            f"Stage: {stage}. Subgoal: {subgoal}. "
+            "Return JSON: {type, reason, target?, text?, key?, scroll?, expect?}. "
+            "Target schema: {strategy, role?, name?, href_contains?, text?, selector?, nth?}. "
+            "Interaction map JSON follows:\n"
+            f"{interaction_map_json}"
+        )
+        return self._call_action(self._model_nav, system, user, png_bytes)
 
     def _call_action(self, model: str, system: str, user: str, png_bytes: bytes) -> Action:
         payload = self._call_json(model, system, user, png_bytes)
@@ -92,33 +129,8 @@ class VisionClient:
     @staticmethod
     def _normalize_action_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         action_type = payload.get("type")
-        if isinstance(action_type, str) and action_type.lower() in ("bbox", "box"):
-            payload["type"] = "click"
         if isinstance(action_type, str) and action_type.lower() in ("click_type", "click-and-type", "click_and_type"):
             payload["type"] = "click"
-        # Map top-level coords -> bbox if present.
-        if "coords" in payload and "bbox" not in payload:
-            payload["bbox"] = payload.get("coords")
-        # If bbox is a list of bboxes, move them into candidates.
-        bbox_val = payload.get("bbox")
-        if isinstance(bbox_val, list) and bbox_val and isinstance(bbox_val[0], list):
-            payload["candidates"] = [{"bbox": b} for b in bbox_val]
-            payload["bbox"] = None
-        # Normalize candidates
-        cands = payload.get("candidates")
-        if isinstance(cands, list):
-            norm = []
-            for c in cands:
-                if isinstance(c, dict):
-                    if "coords" in c and "bbox" not in c:
-                        c["bbox"] = c.get("coords")
-                    if isinstance(c.get("bbox"), dict):
-                        c = {**c, **c["bbox"]}
-                    if "bbox" in c and isinstance(c["bbox"], list):
-                        norm.append(c)
-                elif isinstance(c, list) and len(c) == 4:
-                    norm.append({"bbox": c})
-            payload["candidates"] = norm
         expect = payload.get("expect")
         if isinstance(expect, str):
             payload["expect"] = {"page_contains_text": expect}
@@ -152,6 +164,38 @@ class VisionClient:
             }
             if key not in allowed:
                 payload["key"] = None
+        target = payload.get("target")
+        if isinstance(target, dict):
+            strat = target.get("strategy")
+            if isinstance(strat, str):
+                norm = strat.strip().lower().replace("-", "_").replace("+", "_").replace(" ", "_")
+                if norm in ("role_name", "rolename", "role", "role__name"):
+                    target["strategy"] = "role_name"
+                elif norm in ("href", "href_contains", "hrefcontains", "href_substring"):
+                    target["strategy"] = "href_contains"
+                elif norm in ("direct_selector", "selector", "css_selector"):
+                    target["strategy"] = "direct_selector"
+                elif norm in ("label", "aria_label", "aria"):
+                    target["strategy"] = "label"
+                elif norm in ("placeholder", "place_holder"):
+                    target["strategy"] = "placeholder"
+                elif norm in ("text", "name"):
+                    target["strategy"] = "text"
+            if "strategy" not in target or not target.get("strategy"):
+                if target.get("href_contains"):
+                    target["strategy"] = "href_contains"
+                elif target.get("selector"):
+                    target["strategy"] = "direct_selector"
+                elif target.get("role") and target.get("name"):
+                    target["strategy"] = "role_name"
+                elif target.get("label"):
+                    target["strategy"] = "label"
+                elif target.get("placeholder"):
+                    target["strategy"] = "placeholder"
+                elif target.get("text"):
+                    target["strategy"] = "text"
+            if "nth" not in target or target.get("nth") is None:
+                target["nth"] = 0
         return payload
 
     def _call_json(self, model: str, system: str, user: str, png_bytes: bytes) -> Dict[str, Any]:
@@ -160,6 +204,7 @@ class VisionClient:
         last_err: Optional[Exception] = None
         for attempt in range(3):
             try:
+                self.last_request = {"model": model, "system": system, "user": user}
                 resp = self._client.responses.create(
                     model=model,
                     input=[
@@ -192,6 +237,7 @@ class VisionClient:
                         text = ""
                 if not text.strip():
                     raise RuntimeError(f"Empty model output_text (model={model})")
+                self.last_response_text = text
                 cleaned = text.strip()
                 if cleaned.startswith("```"):
                     cleaned = cleaned.strip("`")

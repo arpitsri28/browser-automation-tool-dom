@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple, List
-import os
-import time
-from io import BytesIO
-from PIL import Image, ImageDraw
+from typing import Any, Dict, List
 
 from langgraph.graph import END, StateGraph
 
@@ -14,7 +10,6 @@ from tools.extractor import ReleaseExtractor
 from tools.validator import Validator
 from tools.vision import Action, VisionClient
 from utils.logging import log_event
-from utils.bbox_guards import bbox_in_valid_column, blue_ratio
 from utils.trace import TraceWriter
 
 
@@ -30,11 +25,19 @@ def build_graph(
 
     def observe_node(state_dict: Dict[str, Any]) -> Dict[str, Any]:
         state = AgentState.model_validate(state_dict)
-        obs = browser.observe()
+        obs = browser.observe(include_interaction_map=True)
         state.current_url = obs.url
         state.page_title = obs.title
         state.last_png_bytes = obs.screenshot_png
         state.last_png_bytes_raw = obs.screenshot_png
+        if state.current_url:
+            if "/releases" in state.current_url:
+                state.stage = Stage.RELEASES
+            elif "/search" in state.current_url:
+                state.stage = Stage.SEARCH_RESULTS
+            elif state.target_repo and state.target_repo.lower() in state.current_url.lower():
+                state.stage = Stage.REPO
+        state.interaction_map = obs.interaction_map or []
         if state.step_count == 0 and not state.run_dir:
             state.run_dir = tracer.run_dir
         if state.run_dir:
@@ -47,6 +50,8 @@ def build_graph(
                     "url": obs.url,
                     "title": obs.title,
                     "stage": state.stage,
+                    "interaction_map_len": len(state.interaction_map),
+                    "interaction_map": state.interaction_map,
                 },
             )
         state.next_node = "decide"
@@ -55,29 +60,47 @@ def build_graph(
 
     def decide_node(state_dict: Dict[str, Any]) -> Dict[str, Any]:
         state = AgentState.model_validate(state_dict)
-        if state.current_url and "/search" in state.current_url:
-            state.stage = Stage.SEARCH_RESULTS
+        if state.current_url:
+            if "/releases" in state.current_url:
+                state.stage = Stage.RELEASES
+            elif "/search" in state.current_url:
+                state.stage = Stage.SEARCH_RESULTS
+            elif state.target_repo and state.target_repo.lower() in state.current_url.lower():
+                state.stage = Stage.REPO
+        if state.stage == Stage.RELEASES:
+            state.next_node = "extract"
+            return state.model_dump()
         subgoal = _subgoal_for_stage(state)
         raw = state.last_png_bytes_raw or b""
-        if state.pending_candidates and state.stage == Stage.SEARCH_RESULTS:
-            action = Action.model_validate(
-                {"type": "click", "reason": "pending_candidate", "bbox": state.pending_candidates[0]["bbox"]}
-            )
-        elif state.retry_count > 0:
+        if state.retry_count > 0:
             critique_goal = (
                 subgoal
-                + " The previous attempt did not change the URL. Return a corrected bbox or a new action using the current screenshot."
+                + " The previous attempt did not change the URL. Return a corrected target using the interaction map."
             )
-            action = vision.get_action(raw, critique_goal, state.stage.value)
+            interaction_map_json = _interaction_map_json(state.interaction_map)
+            action = vision.get_action_hybrid(raw, interaction_map_json, critique_goal, state.stage.value)
         else:
-            action = vision.get_action(raw, subgoal, state.stage.value)
+            interaction_map_json = _interaction_map_json(state.interaction_map)
+            action = vision.get_action_hybrid(raw, interaction_map_json, subgoal, state.stage.value)
+        if action.type in ("click", "type") and not action.target:
+            action = Action.model_validate(
+                {
+                    "type": "scroll",
+                    "reason": "missing_target_scroll_down",
+                    "scroll": {"direction": "down", "amount": 500},
+                }
+            )
         state.last_action = action.model_dump()
-        if action.bbox:
-            state.last_bbox = tuple(action.bbox)
-        if action.bbox and state.last_png_bytes:
-            _save_bbox_overlay(state.last_png_bytes, action.bbox, state.step_count + 1)
         if state.run_dir:
             tracer.save_json(state.step_count + 1, "action", state.last_action)
+            if vision.last_request:
+                tracer.save_json(state.step_count + 1, "vlm_request", vision.last_request)
+            if vision.last_response_text:
+                tracer.save_json(
+                    state.step_count + 1,
+                    "vlm_response_text",
+                    {"text": vision.last_response_text},
+                )
         state.next_node = "act"
         log_event(logger, "decide", subgoal=subgoal, action=state.last_action)
         return state.model_dump()
@@ -85,70 +108,6 @@ def build_graph(
     def act_node(state_dict: Dict[str, Any]) -> Dict[str, Any]:
         state = AgentState.model_validate(state_dict)
         action = Action.model_validate(state.last_action or {"type": "noop", "reason": "missing"})
-        if state.stage == Stage.SEARCH_RESULTS and action.type == "click" and action.bbox:
-            success = _explore_click_points_multi(browser, tuple(action.bbox), state.target_repo, logger)
-            if success:
-                state.stage = Stage.REPO
-            state.step_count += 1
-            state.next_node = "validate"
-            log_event(logger, "act", action=state.last_action, step=state.step_count)
-            return state.model_dump()
-        if state.stage == Stage.SEARCH_RESULTS and state.last_png_bytes_raw:
-            img = Image.open(BytesIO(state.last_png_bytes_raw))
-            img_w, img_h = img.size
-            candidates = []
-            if action.candidates:
-                for c in action.candidates:
-                    bbox = c.bbox if hasattr(c, "bbox") else None
-                    if isinstance(bbox, list) and len(bbox) == 4:
-                        candidates.append({"bbox": bbox, "confidence": getattr(c, "confidence", None), "reason": getattr(c, "reason", None)})
-            if action.type == "click_candidates":
-                candidates.extend([])
-            if action.bbox:
-                candidates.append({"bbox": action.bbox, "confidence": None, "reason": "primary"})
-
-            if candidates and action.type in ("click", "click_candidates"):
-                chosen = None
-                reject_logs = []
-                for c in candidates:
-                    bbox = c["bbox"]
-                    in_col = bbox_in_valid_column(tuple(bbox), img_w, img_h)
-                    ratio = blue_ratio(state.last_png_bytes_raw, tuple(bbox))
-                    reject_logs.append(
-                        {
-                            "bbox": bbox,
-                            "center": ((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2),
-                            "in_valid_column": in_col,
-                            "blue_ratio": ratio,
-                        }
-                    )
-                    if in_col:
-                        chosen = bbox
-                        break
-                if not chosen:
-                    state.retry_count += 1
-                    if state.run_dir:
-                        rej_dir = os.path.join(state.run_dir, "rejections")
-                        os.makedirs(rej_dir, exist_ok=True)
-                        rej_path = os.path.join(rej_dir, f"step_{state.step_count + 1:02d}_rejected_action.json")
-                        with open(rej_path, "w", encoding="utf-8") as f:
-                            import json
-                            json.dump(
-                                {"action": state.last_action, "stage": state.stage, "candidates": reject_logs},
-                                f,
-                                ensure_ascii=True,
-                                indent=2,
-                            )
-                    log_event(logger, "reject", reason={"candidates": reject_logs}, step=state.step_count + 1)
-                    if state.retry_count > state.max_retries_per_stage:
-                        state.stage = Stage.DONE
-                        state.next_node = END
-                        return state.model_dump()
-                    state.next_node = "validate"
-                    return state.model_dump()
-                remaining = [c for c in candidates if c["bbox"] != chosen]
-                state.pending_candidates = remaining
-                action = Action.model_validate({**action.model_dump(), "bbox": chosen, "type": "click"})
         _execute_action(browser, action, state)
         state.step_count += 1
         state.next_node = "validate"
@@ -162,6 +121,23 @@ def build_graph(
             return state.model_dump()
         result, img_hash = validator.assess(state, state.last_png_bytes)
         log_event(logger, "validate", result=result.__dict__, hash=img_hash)
+
+        expect = state.last_action.get("expect") if state.last_action else None
+        if isinstance(expect, dict) and expect.get("page_contains_text"):
+            expect_text = expect.get("page_contains_text")
+            if not isinstance(expect_text, str) or len(expect_text) > 80:
+                expect_text = None
+            try:
+                if expect_text:
+                    browser.page.get_by_text(expect_text, exact=False).first.wait_for(state="visible", timeout=1200)
+            except Exception:
+                state.retry_count += 1
+                if state.retry_count > state.max_retries_per_stage:
+                    state.stage = Stage.DONE
+                    state.next_node = END
+                    return state.model_dump()
+                state.next_node = "observe"
+                return state.model_dump()
 
         if state.current_url and "/login" in state.current_url:
             state.next_node = "observe"
@@ -189,23 +165,32 @@ def build_graph(
             return state.model_dump()
 
         if (
+            state.stage == Stage.HOME
+            and state.current_url
+            and "github.com" in state.current_url
+            and state.last_action
+            and state.last_action.get("type") == "type"
+            and state.retry_count < state.max_retries_per_stage
+        ):
+            state.retry_count += 1
+            state.last_action = {"type": "press", "reason": "home_search_shortcut", "key": "/"}
+            state.next_node = "act"
+            return state.model_dump()
+
+        if (
             state.stage == Stage.SEARCH_RESULTS
             and state.last_action
             and state.last_action.get("type") == "click"
             and len(state.last_urls) >= 2
             and state.last_urls[-1] == state.last_urls[-2]
         ):
-            if state.pending_candidates:
-                next_cand = state.pending_candidates.pop(0)
-                state.last_action = {"type": "click", "reason": "next_candidate", "bbox": next_cand["bbox"]}
-                state.next_node = "act"
-                return state.model_dump()
             state.refine_level = min(state.refine_level + 1, 2)
             state.retry_count += 1
             state.next_node = "observe"
             return state.model_dump()
 
-        if result.should_extract and state.stage == Stage.RELEASES:
+        if result.should_extract:
+            state.stage = Stage.RELEASES
             state.next_node = "extract"
             return state.model_dump()
 
@@ -214,6 +199,26 @@ def build_graph(
 
     def extract_node(state_dict: Dict[str, Any]) -> Dict[str, Any]:
         state = AgentState.model_validate(state_dict)
+        # Refresh on the latest release page and capture a full-page screenshot for extraction.
+        try:
+            if state.target_repo:
+                latest_url = f"https://github.com/{state.target_repo}/releases/latest"
+                if not state.current_url or "/releases/latest" not in state.current_url:
+                    browser.page.goto(latest_url, wait_until="domcontentloaded")
+            browser.wait_for_idle()
+        except Exception:
+            pass
+        try:
+            state.current_url = browser.page.url
+            state.page_title = browser.page.title()
+        except Exception:
+            pass
+        try:
+            png = browser.page.screenshot(full_page=True)
+        except Exception:
+            png = None
+        state.last_png_bytes = png
+        state.last_png_bytes_raw = png
         if not state.last_png_bytes:
             state.next_node = "observe"
             return state.model_dump()
@@ -239,7 +244,7 @@ def build_graph(
     graph.add_conditional_edges(
         "decide",
         lambda s: s.get("next_node", "act"),
-        {"act": "act"},
+        {"act": "act", "extract": "extract"},
     )
     graph.add_conditional_edges(
         "act",
@@ -262,17 +267,30 @@ def build_graph(
 
 def _subgoal_for_stage(state: AgentState) -> str:
     if state.stage == Stage.HOME:
-        return f"Find the search bar and search for {state.target_repo}."
+        if _has_search_overlay(state.interaction_map) or _has_search_textbox(state.interaction_map):
+            return (
+                f"Type {state.target_repo} into the GitHub site search textbox shown in the interaction map, then press Enter. "
+                "Use a textbox target (role='textbox') with name/label/placeholder 'Search' if available."
+            )
+        return (
+            "Open the GitHub site search control so the search textbox appears. "
+            "Click the header search button labeled 'Search or jump to...'."
+        )
     if state.stage == Stage.SEARCH_RESULTS:
         return (
             "You are on GitHub search results. "
-            f"Find the FIRST result card for \"{state.target_repo}\" and return a coarse bbox around the entire card "
-            "(rounded rectangle containing avatar, title, description). Do NOT return a tight link bbox."
+            f"Click the repository result for \"{state.target_repo}\". "
+            "Prefer a link whose href contains the owner/repo."
         )
     if state.stage == Stage.REPO:
+        if not _has_releases_link(state.interaction_map):
+            return (
+                "Scroll down to find the Releases section in the right sidebar. "
+                "Then click the Releases link when it appears."
+            )
         return (
             "Find and click the Releases section in the right sidebar. "
-            "If Releases is not visible, scroll down until it appears, then click it."
+            "Prefer a link with href containing '/releases'. If not visible, scroll down until it appears."
         )
     if state.stage == Stage.RELEASES:
         return "Ensure the latest release card is visible and readable."
@@ -280,8 +298,15 @@ def _subgoal_for_stage(state: AgentState) -> str:
 
 
 def _execute_action(browser: BrowserSession, action: Action, state: AgentState) -> None:
-    if action.type == "click" and action.bbox:
-        browser.click_bbox(tuple(action.bbox))
+    if action.type == "click" and action.target:
+        ok = _click_target(browser, action)
+        if not ok:
+            if state.mode == "hybrid_dom" and state.stage == Stage.HOME:
+                browser.press_key("/")
+                browser.wait_for_idle()
+                return
+            state.retry_count += 1
+            return
         if action.text and state.stage == Stage.HOME:
             browser.press_key("Meta+A")
             browser.press_key("Backspace")
@@ -292,8 +317,15 @@ def _execute_action(browser: BrowserSession, action: Action, state: AgentState) 
         browser.wait_for_idle()
         return
     if action.type == "type":
-        if action.bbox:
-            browser.type_into_bbox(action.bbox, action.text or "")
+        if action.target:
+            # If model targeted a non-textbox, click it to open the textbox, then let next step type.
+            if action.target.role and action.target.role != "textbox":
+                _click_target(browser, Action.model_validate({**action.model_dump(), "type": "click"}))
+                return
+            ok = _fill_target(browser, action)
+            if not ok:
+                state.retry_count += 1
+                return
         else:
             browser.type_text(action.text or "")
         if action.key:
@@ -318,86 +350,112 @@ def _execute_action(browser: BrowserSession, action: Action, state: AgentState) 
     return
 
 
-def _save_bbox_overlay(png_bytes: bytes, bbox: tuple[int, int, int, int], step: int) -> None:
-    os.makedirs("bbox_img", exist_ok=True)
-    img = Image.open(BytesIO(png_bytes)).convert("RGBA")
-    draw = ImageDraw.Draw(img)
-    x1, y1, x2, y2 = bbox
-    draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 102, 255), width=2)
-    out_path = os.path.join("bbox_img", f"step_{step:02d}_bbox.png")
-    img.save(out_path)
+def _interaction_map_json(interaction_map: List[Dict[str, Any]]) -> str:
+    try:
+        import json
+        return json.dumps(interaction_map, ensure_ascii=True, indent=2)
+    except Exception:
+        return "[]"
 
 
-def _explore_click_points_multi(
-    browser: BrowserSession, bbox: Tuple[int, int, int, int], target_repo: str, logger
-) -> bool:
-    x1, y1, x2, y2 = _clamp_bbox_to_viewport(browser, bbox)
-    if x2 <= x1 + 20 or y2 <= y1 + 20:
-        return False
-
-    rounds = []
-    rounds.append(("A", (x1, y1, x2, y2), _grid_points(x1, y1, x2, y2, xs=3, ys=2)))
-
-    bx1, by1, bx2, by2 = _shrink_top_left((x1, y1, x2, y2), 0.70)
-    rounds.append(("B", (bx1, by1, bx2, by2), _grid_points(bx1, by1, bx2, by2, xs=5, ys=2)))
-
-    cx1, cy1, cx2, cy2 = _shrink_top_left((bx1, by1, bx2, by2), 0.70)
-    rounds.append(("C", (cx1, cy1, cx2, cy2), _grid_points(cx1, cy1, cx2, cy2, xs=5, ys=2)))
-
-    target_path = f"/{target_repo}".lower()
-    for label, (rx1, ry1, rx2, ry2), points in rounds:
-        log_event(
-            logger,
-            "explore_round",
-            round=label,
-            bbox=[rx1, ry1, rx2, ry2],
-            points=points,
-        )
-        for (px, py) in points:
-            before = browser.page.url
-            browser.click_point(px, py)
-            time.sleep(0.8)
-            try:
-                browser.page.wait_for_load_state("domcontentloaded", timeout=1500)
-            except Exception:
-                pass
-            after = browser.page.url
-            log_event(logger, "explore_click", point=[px, py], before=before, after=after)
-            if after != before and target_path in after.lower():
-                return True
+def _has_search_textbox(interaction_map: List[Dict[str, Any]]) -> bool:
+    for item in interaction_map:
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") != "textbox":
+            continue
+        label = (item.get("aria_label") or "") + " " + (item.get("placeholder") or "") + " " + (item.get("label") or "")
+        if "search" in label.lower():
+            return True
     return False
 
 
-def _grid_points(x1: int, y1: int, x2: int, y2: int, xs: int, ys: int) -> List[List[int]]:
-    w = max(1, x2 - x1)
-    h = max(1, y2 - y1)
-    xs_fracs = [(i + 1) / (xs + 1) for i in range(xs)]
-    ys_fracs = [(i + 1) / (ys + 1) for i in range(ys)]
-    points: List[List[int]] = []
-    for fy in ys_fracs:
-        for fx in xs_fracs:
-            px = min(max(x1 + int(fx * w), x1 + 4), x2 - 4)
-            py = min(max(y1 + int(fy * h), y1 + 4), y2 - 4)
-            points.append([px, py])
-    return points[:10]
+def _has_search_overlay(interaction_map: List[Dict[str, Any]]) -> bool:
+    for item in interaction_map:
+        if not isinstance(item, dict):
+            continue
+        text = (item.get("text") or "") + " " + (item.get("aria_label") or "")
+        if "search syntax tips" in text.lower():
+            return True
+        if "search all of github" in text.lower():
+            return True
+    return False
 
 
-def _shrink_top_left(bbox: Tuple[int, int, int, int], scale: float) -> Tuple[int, int, int, int]:
-    x1, y1, x2, y2 = bbox
-    w = max(1, x2 - x1)
-    h = max(1, y2 - y1)
-    return (x1, y1, x1 + int(scale * w), y1 + int(scale * h))
+def _has_releases_link(interaction_map: List[Dict[str, Any]]) -> bool:
+    for item in interaction_map:
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") != "link":
+            continue
+        href = (item.get("href") or "")
+        text = (item.get("text") or "") + " " + (item.get("aria_label") or "")
+        if "/releases" in href:
+            return True
+        if "releases" in text.lower():
+            return True
+    return False
 
 
-def _clamp_bbox_to_viewport(
-    browser: BrowserSession, bbox: Tuple[int, int, int, int]
-) -> Tuple[int, int, int, int]:
-    x1, y1, x2, y2 = bbox
-    viewport = browser.page.viewport_size or {"width": 1280, "height": 720}
-    w = viewport["width"]
-    h = viewport["height"]
-    x1 = max(220, min(x1, w))
-    x2 = max(220, min(x2, w))
-    y1 = max(0, min(y1, h))
-    y2 = max(0, min(y2, h))
-    return x1, y1, x2, y2
+def _locator_for_target(browser: BrowserSession, action: Action):
+    target = action.target
+    if not target:
+        return None
+    strategy = target.strategy
+    nth = target.nth or 0
+    page = browser.page
+    if strategy in ("href_contains", "href") and target.href_contains:
+        href = target.href_contains.replace("'", "\\'")
+        locator = page.locator(f"a[href*='{href}']")
+    elif strategy == "direct_selector" and target.selector:
+        locator = page.locator(target.selector)
+    elif strategy in ("role_name", "role+name") and target.role and target.name:
+        locator = page.get_by_role(target.role, name=target.name, exact=False)
+    elif strategy == "label" and target.label:
+        locator = page.get_by_label(target.label, exact=False)
+    elif strategy == "placeholder" and target.placeholder:
+        locator = page.get_by_placeholder(target.placeholder)
+    elif strategy == "text" and target.text:
+        locator = page.get_by_text(target.text, exact=False)
+    else:
+        return None
+    return locator.nth(nth)
+
+
+def _click_target(browser: BrowserSession, action: Action) -> bool:
+    locator = _locator_for_target(browser, action)
+    if locator is None:
+        return False
+    if locator.count() == 0 or not _is_visible(locator):
+        target = action.target
+        if target and target.strategy in ("role_name", "role+name") and target.name:
+            alt = browser.page.get_by_role("link", name=target.name, exact=False)
+            if alt.count() > 0 and _is_visible(alt.nth(target.nth or 0)):
+                locator = alt.nth(target.nth or 0)
+            else:
+                alt = browser.page.get_by_text(target.name, exact=False)
+                if alt.count() > 0 and _is_visible(alt.nth(target.nth or 0)):
+                    locator = alt.nth(target.nth or 0)
+        if locator.count() == 0 or not _is_visible(locator):
+            return False
+    locator.wait_for(state="visible", timeout=2000)
+    locator.click()
+    return True
+
+
+def _fill_target(browser: BrowserSession, action: Action) -> bool:
+    locator = _locator_for_target(browser, action)
+    if locator is None:
+        return False
+    if locator.count() == 0:
+        return False
+    locator.wait_for(state="visible", timeout=2000)
+    locator.fill(action.text or "")
+    return True
+
+
+def _is_visible(locator) -> bool:
+    try:
+        return locator.is_visible()
+    except Exception:
+        return False
